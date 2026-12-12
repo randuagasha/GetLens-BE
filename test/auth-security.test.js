@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes, scrypt as scryptCallback } from "node:crypto";
+import { promisify } from "node:util";
 import { generateOtp, hashOtp, verifyOtpHash, OTP_TTL_MS, OTP_COOLDOWN_MS, OTP_MAX_ATTEMPTS } from "../src/utils/otp.js";
-import { hashPassword, validatePassword, verifyPassword } from "../src/utils/password.js";
+import { hashPassword, needsPasswordRehash, validatePassword, verifyPassword } from "../src/utils/password.js";
 import { createSessionToken, verifySessionToken, sessionCookie, clearSessionCookie } from "../src/utils/session.js";
 import { publicAgreementDocuments, AGREEMENT_VERSIONS } from "../src/services/agreements.js";
 import { rateLimit, resetRateLimitsForTests } from "../src/middleware/rate-limit.js";
+import { requireAuth } from "../src/middleware/require-auth.js";
 import { AuthError, login, register, verifyEmail } from "../src/services/auth.service.js";
+import { prisma } from "../src/services/prisma.js";
 
 const secret = "test-only-secret-with-more-than-thirty-two-bytes";
 
@@ -22,14 +26,23 @@ test("OTP generation, hashing, expiry policy, and attempt policy", () => {
   assert.equal(OTP_MAX_ATTEMPTS, 5);
 });
 
-test("password policy and salted scrypt hash verification", async () => {
+test("password policy uses Argon2id and still verifies legacy scrypt hashes", async () => {
   assert.equal(validatePassword("weak"), "Password harus terdiri dari 8 sampai 128 karakter.");
   assert.equal(validatePassword("LongPassword123!"), null);
   const hash = await hashPassword("LongPassword123!");
+  assert.match(hash, /^\$argon2id\$/);
   assert.notEqual(hash, "LongPassword123!");
   assert.notEqual(hash, await hashPassword("LongPassword123!"));
   assert.equal(await verifyPassword("LongPassword123!", hash), true);
   assert.equal(await verifyPassword("WrongPassword123!", hash), false);
+  assert.equal(needsPasswordRehash(hash), false);
+
+  const salt = randomBytes(16);
+  const key = Buffer.from(await promisify(scryptCallback)("LongPassword123!", salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }));
+  const legacyHash = `scrypt$16384$8$1$${salt.toString("base64url")}$${key.toString("base64url")}`;
+  assert.equal(await verifyPassword("LongPassword123!", legacyHash), true);
+  assert.equal(await verifyPassword("WrongPassword123!", legacyHash), false);
+  assert.equal(needsPasswordRehash(legacyHash), true);
 });
 
 test("session tokens expire and cookies are HttpOnly", () => {
@@ -41,6 +54,61 @@ test("session tokens expire and cookies are HttpOnly", () => {
   assert.match(sessionCookie(token, false), /HttpOnly/);
   assert.match(sessionCookie(token, false), /SameSite=Lax/);
   assert.match(clearSessionCookie(false), /Max-Age=0/);
+});
+
+test("protected endpoints reject missing, invalid, and expired sessions", async () => {
+  const validToken = createSessionToken({ id: "user-1", email: "person@example.com", role: "USER" }, 1000, secret);
+  for (const cookie of [undefined, "getlens_session=invalid", `getlens_session=${validToken}`]) {
+    const request = { headers: { cookie } };
+    let status = 0;
+    let body;
+    let continued = false;
+    const response = {
+      status(value) { status = value; return this; },
+      json(value) { body = value; return this; },
+    };
+    await requireAuth(request, response, () => { continued = true; });
+    assert.equal(status, 401);
+    assert.equal(body.error.code, "UNAUTHORIZED");
+    assert.equal(continued, false);
+  }
+});
+
+test("login issues a session only for an active, verified database user", async () => {
+  const password = "LongPassword123!";
+  const encoded = await hashPassword(password);
+  let databaseUser = {
+    id: "user-1",
+    email: "person@example.com",
+    password: encoded,
+    role: "USER",
+    isActive: true,
+    isEmailVerified: true,
+  };
+  const originalFindUnique = prisma.users.findUnique;
+  prisma.users.findUnique = async () => databaseUser;
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = secret;
+
+  try {
+    const result = await login({ email: "person@example.com", password });
+    assert.equal(result.user.role, "USER");
+    assert.equal(result.user.isEmailVerified, true);
+    assert.equal("password" in result.user, false);
+    assert.equal(typeof result.token, "string");
+
+    await assert.rejects(login({ email: "person@example.com", password: "WrongPassword123!" }), (error) => error instanceof AuthError && error.code === "INVALID_CREDENTIALS");
+    databaseUser = { ...databaseUser, isEmailVerified: false };
+    await assert.rejects(login({ email: "person@example.com", password }), (error) => error instanceof AuthError && error.code === "EMAIL_NOT_VERIFIED");
+    databaseUser = { ...databaseUser, isEmailVerified: true, isActive: false };
+    await assert.rejects(login({ email: "person@example.com", password }), (error) => error instanceof AuthError && error.code === "ACCOUNT_INACTIVE");
+    databaseUser = null;
+    await assert.rejects(login({ email: "person@example.com", password }), (error) => error instanceof AuthError && error.code === "INVALID_CREDENTIALS");
+  } finally {
+    prisma.users.findUnique = originalFindUnique;
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
 });
 
 test("versioned account documents are served by the backend source of truth", () => {

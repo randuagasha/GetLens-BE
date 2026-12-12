@@ -6,16 +6,19 @@
     "test": "node --test test/auth-security.test.js"
   },
   "dependencies": {
-    "@prisma/adapter-pg": "^7.9.1",
-    "@prisma/client": "^7.9.1",
+    "@node-rs/argon2": "^2.2.2",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "nodemailer": "^10.6.6",
-    "nodemon": "^3.1.14",
     "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/nodemailer": "^8.0.2",
-    "prisma": "^7.9.1"
+    "prisma": "^7.10.1"
+  },
+  "overrides": {
+    "effect": "3.22.1"
   }
 }

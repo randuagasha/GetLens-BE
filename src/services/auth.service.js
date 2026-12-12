@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { prisma } from "./prisma.js";
 import { sendVerificationEmail } from "./email.service.js";
 import { AGREEMENT_VERSIONS } from "./agreements.js";
-import { hashPassword, validatePassword, verifyPassword } from "../utils/password.js";
+import { hashPassword, needsPasswordRehash, validatePassword, verifyPassword } from "../utils/password.js";
 import { generateOtp, hashOtp, verifyOtpHash, OTP_COOLDOWN_MS, OTP_MAX_ATTEMPTS, OTP_TTL_MS } from "../utils/otp.js";
 import { createSessionToken } from "../utils/session.js";
 
@@ -14,7 +14,7 @@ export class AuthError extends Error {
   }
 }
 
-const safeUser = (user) => ({ id: user.id, email: user.email, role: user.role });
+const safeUser = (user) => ({ id: user.id, email: user.email, role: user.role, isEmailVerified: user.isEmailVerified });
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function normalizeEmail(email) {
@@ -197,7 +197,7 @@ export async function verifyEmail({ email, otp }) {
 
 export async function login({ email, password }) {
   const normalizedEmail = normalizeEmail(email);
-  if (typeof password !== "string" || password.length > 128) {
+  if (typeof password !== "string" || password.length === 0 || password.length > 128) {
     throw new AuthError("INVALID_CREDENTIALS", "Email atau password tidak cocok.", 401);
   }
   const user = await prisma.users.findUnique({ where: { email: normalizedEmail } });
@@ -206,11 +206,21 @@ export async function login({ email, password }) {
   }
   if (!user.isActive) throw new AuthError("ACCOUNT_INACTIVE", "Akun ini sedang tidak aktif.", 403);
   if (!user.isEmailVerified) throw new AuthError("EMAIL_NOT_VERIFIED", "Verifikasi email sebelum masuk.", 403);
+  if (needsPasswordRehash(user.password)) {
+    const upgradedPassword = await hashPassword(password);
+    await prisma.users.updateMany({
+      where: { id: user.id, password: user.password },
+      data: { password: upgradedPassword },
+    });
+  }
   return { user: safeUser(user), token: createSessionToken(user) };
 }
 
 export async function findSessionUser(userId) {
-  const user = await prisma.users.findUnique({ where: { id: userId } });
+  const user = await prisma.users.findUnique({
+    where: { id: userId },
+    select: { id: true, email: true, role: true, isEmailVerified: true, isActive: true },
+  });
   if (!user || !user.isActive || !user.isEmailVerified) return null;
   return safeUser(user);
 }

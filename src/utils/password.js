@@ -1,9 +1,11 @@
-import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
+import { scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { Algorithm, hash as argon2Hash, verify as argon2Verify } from "@node-rs/argon2";
 
 const scrypt = promisify(scryptCallback);
 const KEY_LENGTH = 64;
 const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const ARGON2_OPTIONS = { algorithm: Algorithm.Argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1, outputLen: 32 };
 
 export function validatePassword(password) {
   if (typeof password !== "string" || password.length < 8 || password.length > 128) {
@@ -17,13 +19,17 @@ export function validatePassword(password) {
 }
 
 export async function hashPassword(password) {
-  const salt = randomBytes(16);
-  const derived = await scrypt(password, salt, KEY_LENGTH, SCRYPT_OPTIONS);
-  return `scrypt$${SCRYPT_OPTIONS.N}$${SCRYPT_OPTIONS.r}$${SCRYPT_OPTIONS.p}$${salt.toString("base64url")}$${Buffer.from(derived).toString("base64url")}`;
+  return argon2Hash(password, ARGON2_OPTIONS);
 }
 
 export async function verifyPassword(password, encoded) {
   if (typeof encoded !== "string") return false;
+  if (encoded.startsWith("$argon2id$")) {
+    try { return await argon2Verify(encoded, password, { algorithm: Algorithm.Argon2id }); }
+    catch { return false; }
+  }
+
+  // Existing GetLens accounts use scrypt; keep them valid and upgrade on next login.
   const [algorithm, n, r, p, saltText, keyText, extra] = encoded.split("$");
   if (algorithm !== "scrypt" || !n || !r || !p || !saltText || !keyText || extra) return false;
   const cost = Number(n);
@@ -39,4 +45,8 @@ export async function verifyPassword(password, encoded) {
   } catch {
     return false;
   }
+}
+
+export function needsPasswordRehash(encoded) {
+  return typeof encoded !== "string" || !encoded.startsWith("$argon2id$");
 }
