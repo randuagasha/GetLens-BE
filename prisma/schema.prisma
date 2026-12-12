@@ -1,0 +1,71 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum role {
+  USER
+  ADMIN
+}
+
+enum AgreementType {
+  TERMS_AND_CONDITIONS
+  PRIVACY_POLICY
+}
+
+model Users {
+  id                 String              @id @default(uuid())
+  email              String              @unique
+  password           String
+  role               role                @default(USER)
+  isEmailVerified    Boolean             @default(false)
+  isActive           Boolean             @default(true)
+  emailVerifications EmailVerification[]
+  agreements         UserAgreement[]
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  @@index([role])
+  @@index([isActive])
+}
+
+model UserAgreement {
+  id              String        @id @default(uuid())
+  userId          String
+  user            Users         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documentType    AgreementType
+  documentVersion String
+  agreedAt        DateTime      @default(now())
+
+  // info buat audit
+  ipAdrress String?
+  userAgent String?
+
+  @@unique([userId, documentType, documentVersion])
+  @@index([userId])
+}
+
+model EmailVerification {
+  id     String @id @default(uuid())
+  userId String
+  user   Users  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  otpHash   String
+  expiresAt DateTime
+  attempts  Int       @default(0)
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+}
