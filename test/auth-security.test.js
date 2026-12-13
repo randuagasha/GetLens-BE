@@ -1,14 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes, scrypt as scryptCallback } from "node:crypto";
+import { createHmac, randomBytes, scrypt as scryptCallback } from "node:crypto";
 import { promisify } from "node:util";
 import { generateOtp, hashOtp, verifyOtpHash, OTP_TTL_MS, OTP_COOLDOWN_MS, OTP_MAX_ATTEMPTS } from "../src/utils/otp.js";
 import { hashPassword, needsPasswordRehash, validatePassword, verifyPassword } from "../src/utils/password.js";
-import { createSessionToken, verifySessionToken, sessionCookie, clearSessionCookie } from "../src/utils/session.js";
+import { createSessionToken, verifySessionToken, sessionCookie, clearSessionCookie, TOKEN_TTL_SECONDS } from "../src/utils/session.js";
 import { publicAgreementDocuments, AGREEMENT_VERSIONS } from "../src/services/agreements.js";
-import { rateLimit, resetRateLimitsForTests } from "../src/middleware/rate-limit.js";
+import { accountRateLimitKey, rateLimit } from "../src/middleware/rate-limit.js";
+import { validateEnvironment } from "../src/config/env.js";
+import { archiveProduct, getAdminDashboard, updatePhysicalUnit } from "../src/services/admin.service.js";
+import { validatePackageInput, validatePackageItems, validateProductInput, validateUnitCreateInput, validateUnitUpdateInput } from "../src/validators/admin.validators.js";
+import { HttpError } from "../src/utils/http-error.js";
 import { requireAuth } from "../src/middleware/require-auth.js";
-import { AuthError, login, register, verifyEmail } from "../src/services/auth.service.js";
+import { requireAdmin } from "../src/middleware/require-admin.js";
+import { AuthError, findSessionUser, login, register, revokeSession, verifyEmail } from "../src/services/auth.service.js";
+import { logoutController } from "../src/controllers/auth.controller.js";
 import { prisma } from "../src/services/prisma.js";
 
 const secret = "test-only-secret-with-more-than-thirty-two-bytes";
@@ -47,8 +53,9 @@ test("password policy uses Argon2id and still verifies legacy scrypt hashes", as
 
 test("session tokens expire and cookies are HttpOnly", () => {
   const user = { id: "user-1", email: "person@example.com", role: "USER" };
-  const token = createSessionToken(user, 1000, secret);
+  const token = createSessionToken(user, "session-1", 1000, secret);
   assert.equal(verifySessionToken(token, 1001, secret)?.sub, user.id);
+  assert.equal(verifySessionToken(token, 1001, secret)?.sid, "session-1");
   assert.equal(verifySessionToken(token, 5000, secret), null);
   assert.equal(verifySessionToken(`${token.slice(0, -1)}x`, 1001, secret), null);
   assert.match(sessionCookie(token, false), /HttpOnly/);
@@ -56,8 +63,17 @@ test("session tokens expire and cookies are HttpOnly", () => {
   assert.match(clearSessionCookie(false), /Max-Age=0/);
 });
 
+test("legacy signed tokens without a session ID are rejected", () => {
+  // Bikin contoh token format lama; tanda tangannya valid, tapi dia nggak punya sid di database.
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ sub: "legacy-user", role: "ADMIN", iat: 1000, exp: 5000 })).toString("base64url");
+  const content = `${header}.${payload}`;
+  const signature = createHmac("sha256", secret).update(content).digest("base64url");
+  assert.equal(verifySessionToken(`${content}.${signature}`, 1001, secret), null);
+});
+
 test("protected endpoints reject missing, invalid, and expired sessions", async () => {
-  const validToken = createSessionToken({ id: "user-1", email: "person@example.com", role: "USER" }, 1000, secret);
+  const validToken = createSessionToken({ id: "user-1", email: "person@example.com", role: "USER" }, "session-1", 1000, secret);
   for (const cookie of [undefined, "getlens_session=invalid", `getlens_session=${validToken}`]) {
     const request = { headers: { cookie } };
     let status = 0;
@@ -74,6 +90,209 @@ test("protected endpoints reject missing, invalid, and expired sessions", async 
   }
 });
 
+test("admin authorization trusts the database role, not request role claims", async () => {
+  // Body request ngaku ADMIN, tapi database tetap bilang akun ini USER.
+  const token = createSessionToken({ id: "user-1", email: "person@example.com", role: "ADMIN" }, "session-admin-claim", Math.floor(Date.now() / 1000), secret);
+  const originalFindUnique = prisma.users.findUnique;
+  const originalSessionFindUnique = prisma.userSession.findUnique;
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = secret;
+  prisma.userSession.findUnique = async () => ({
+    userId: "user-1", expiresAt: new Date(Date.now() + 60_000), revokedAt: null,
+    user: { id: "user-1", email: "person@example.com", role: "USER", isEmailVerified: true, isActive: true },
+  });
+
+  try {
+    const userRequest = { headers: { cookie: `getlens_session=${token}` }, body: { role: "ADMIN" } };
+    let userStatus = 0;
+    let userCode;
+    let userContinued = false;
+    const userResponse = {
+      status(value) { userStatus = value; return this; },
+      json(value) { userCode = value.error.code; return this; },
+    };
+    await requireAuth(userRequest, userResponse, () => requireAdmin(userRequest, userResponse, () => { userContinued = true; }));
+    assert.equal(userRequest.authUser.role, "USER");
+    assert.equal(userStatus, 403);
+    assert.equal(userCode, "FORBIDDEN");
+    assert.equal(userContinued, false);
+  } finally {
+    // Balikin mock dan secret biar tes lain tetap jalan dengan kondisi awal.
+    prisma.users.findUnique = originalFindUnique;
+    prisma.userSession.findUnique = originalSessionFindUnique;
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+
+  // ADMIN yang sudah lolos autentikasi boleh lanjut ke endpoint admin.
+  const adminRequest = { authUser: { id: "admin-1", role: "ADMIN" } };
+  let adminContinued = false;
+  requireAdmin(adminRequest, { status() { return this; }, json() { return this; } }, () => { adminContinued = true; });
+  assert.equal(adminContinued, true);
+
+  // Kalau guard kepanggil tanpa identitas terverifikasi, tetap balas 401.
+  let anonymousStatus = 0;
+  const anonymousResponse = {
+    status(value) { anonymousStatus = value; return this; },
+    json() { return this; },
+  };
+  requireAdmin({}, anonymousResponse, () => assert.fail("Anonim tidak boleh lolos ke route admin"));
+  assert.equal(anonymousStatus, 401);
+});
+
+test("inactive users cannot pass authentication before the admin role guard", async () => {
+  // Token ini valid; yang bikin tertolak harus status akun dari database.
+  const token = createSessionToken({ id: "inactive-1", email: "inactive@example.com", role: "ADMIN" }, "inactive-session", Math.floor(Date.now() / 1000), secret);
+  const originalFindUnique = prisma.userSession.findUnique;
+  const previousSecret = process.env.JWT_SECRET;
+  let databaseChecked = false;
+  process.env.JWT_SECRET = secret;
+  prisma.userSession.findUnique = async () => {
+    databaseChecked = true;
+    return {
+      userId: "inactive-1", expiresAt: new Date(Date.now() + 60_000), revokedAt: null,
+      user: { id: "inactive-1", email: "inactive@example.com", role: "ADMIN", isEmailVerified: true, isActive: false },
+    };
+  };
+
+  try {
+    let status = 0;
+    let continued = false;
+    const response = {
+      status(value) { status = value; return this; },
+      json() { return this; },
+    };
+    await requireAuth({ headers: { cookie: `getlens_session=${token}` } }, response, () => { continued = true; });
+    assert.equal(status, 401);
+    assert.equal(databaseChecked, true);
+    assert.equal(continued, false);
+  } finally {
+    // Balikin mock dan secret supaya tes lain tetap pakai kondisi awal.
+    prisma.userSession.findUnique = originalFindUnique;
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
+test("requireAuth accepts only a live session owned by the token user", async () => {
+  // Pakai dua session terpisah biar kelihatan lookup-nya ngunci ke sid yang tepat.
+  const user = { id: "user-session", email: "session@example.com", role: "USER", isEmailVerified: true, isActive: true };
+  const rows = new Map([
+    ["session-live", { userId: user.id, expiresAt: new Date(Date.now() + 60_000), revokedAt: null, user }],
+    ["session-revoked", { userId: user.id, expiresAt: new Date(Date.now() + 60_000), revokedAt: new Date(), user }],
+    ["session-expired", { userId: user.id, expiresAt: new Date(Date.now() - 1), revokedAt: null, user }],
+    ["session-other-user", { userId: "someone-else", expiresAt: new Date(Date.now() + 60_000), revokedAt: null, user }],
+  ]);
+  const originalFindUnique = prisma.userSession.findUnique;
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = secret;
+  prisma.userSession.findUnique = async ({ where }) => rows.get(where.id) || null;
+
+  try {
+    // Session hidup diterima dan user dari database ditempel ke request.
+    const liveToken = createSessionToken(user, "session-live", Math.floor(Date.now() / 1000), secret);
+    const liveRequest = { headers: { cookie: `getlens_session=${liveToken}` } };
+    let liveContinued = false;
+    await requireAuth(liveRequest, { status() { return this; }, json() { return this; } }, () => { liveContinued = true; });
+    assert.equal(liveContinued, true);
+    assert.equal(liveRequest.authUser.id, user.id);
+
+    // Revoke, expiry, atau beda pemilik bikin request berhenti di 401.
+    for (const sessionId of ["session-revoked", "session-expired", "session-other-user"]) {
+      const token = createSessionToken(user, sessionId, Math.floor(Date.now() / 1000), secret);
+      let status = 0;
+      let continued = false;
+      const response = { status(value) { status = value; return this; }, json() { return this; } };
+      await requireAuth({ headers: { cookie: `getlens_session=${token}` } }, response, () => { continued = true; });
+      assert.equal(status, 401);
+      assert.equal(continued, false);
+    }
+  } finally {
+    // Balikin mock dan secret supaya tes lain nggak ikut kena state palsu.
+    prisma.userSession.findUnique = originalFindUnique;
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
+test("logout revokes the current session before clearing the cookie and stays idempotent", async () => {
+  // Simulasikan satu session yang cuma bisa dicabut sekali.
+  const sessionId = "logout-session";
+  const token = createSessionToken({ id: "logout-user" }, sessionId, Math.floor(Date.now() / 1000), secret);
+  const originalUpdateMany = prisma.userSession.updateMany;
+  const previousSecret = process.env.JWT_SECRET;
+  let revoked = false;
+  let updateCalls = 0;
+  const order = [];
+  process.env.JWT_SECRET = secret;
+  prisma.userSession.updateMany = async ({ where }) => {
+    updateCalls += 1;
+    order.push("revoke");
+    if (where.id === sessionId && !revoked) {
+      revoked = true;
+      return { count: 1 };
+    }
+    return { count: 0 };
+  };
+
+  try {
+    // Panggilan pertama mencabut row lalu menghapus cookie browser.
+    const request = { headers: { cookie: `getlens_session=${token}` } };
+    let cookie;
+    let message;
+    const response = {
+      setHeader(_name, value) { order.push("clear-cookie"); cookie = value; return this; },
+      json(value) { message = value.message; return this; },
+    };
+    await logoutController(request, response);
+    assert.equal(revoked, true);
+    assert.ok(order.indexOf("revoke") < order.indexOf("clear-cookie"));
+    assert.match(cookie, /Max-Age=0/);
+    assert.equal(message, "Anda telah keluar.");
+
+    // Logout ulang tetap sukses walau row tadi sudah dicabut.
+    await logoutController(request, response);
+    assert.equal(updateCalls, 2);
+    assert.equal(message, "Anda telah keluar.");
+  } finally {
+    // Pulihkan database mock dan konfigurasi test.
+    prisma.userSession.updateMany = originalUpdateMany;
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
+test("two sessions for one user can be revoked independently", async () => {
+  // Setiap login punya sid sendiri, jadi cabut satu login nggak mematikan yang lain.
+  const userId = "multi-session-user";
+  const user = { id: userId, email: "multi@example.com", role: "USER", isEmailVerified: true, isActive: true };
+  const rows = new Map([
+    ["session-one", { userId, expiresAt: new Date(Date.now() + 60_000), revokedAt: null, user }],
+    ["session-two", { userId, expiresAt: new Date(Date.now() + 60_000), revokedAt: null, user }],
+  ]);
+  const originalFindUnique = prisma.userSession.findUnique;
+  const originalUpdateMany = prisma.userSession.updateMany;
+  prisma.userSession.findUnique = async ({ where }) => rows.get(where.id) || null;
+  prisma.userSession.updateMany = async ({ where, data }) => {
+    const row = rows.get(where.id);
+    if (!row || row.userId !== where.userId || row.revokedAt) return { count: 0 };
+    row.revokedAt = data.revokedAt;
+    return { count: 1 };
+  };
+
+  try {
+    assert.equal((await findSessionUser(userId, "session-one"))?.id, userId);
+    assert.equal((await findSessionUser(userId, "session-two"))?.id, userId);
+    await revokeSession(userId, "session-one");
+    assert.equal(await findSessionUser(userId, "session-one"), null);
+    assert.equal((await findSessionUser(userId, "session-two"))?.id, userId);
+  } finally {
+    // Balikin delegate asli setelah tes isolasi ini selesai.
+    prisma.userSession.findUnique = originalFindUnique;
+    prisma.userSession.updateMany = originalUpdateMany;
+  }
+});
+
 test("login issues a session only for an active, verified database user", async () => {
   const password = "LongPassword123!";
   const encoded = await hashPassword(password);
@@ -86,7 +305,10 @@ test("login issues a session only for an active, verified database user", async 
     isEmailVerified: true,
   };
   const originalFindUnique = prisma.users.findUnique;
+  const originalSessionCreate = prisma.userSession.create;
   prisma.users.findUnique = async () => databaseUser;
+  let savedSession;
+  prisma.userSession.create = async ({ data }) => { savedSession = data; return data; };
   const previousSecret = process.env.JWT_SECRET;
   process.env.JWT_SECRET = secret;
 
@@ -96,6 +318,12 @@ test("login issues a session only for an active, verified database user", async 
     assert.equal(result.user.isEmailVerified, true);
     assert.equal("password" in result.user, false);
     assert.equal(typeof result.token, "string");
+    const claims = verifySessionToken(result.token, Math.floor(Date.now() / 1000), process.env.JWT_SECRET);
+    assert.equal(savedSession.id, claims.sid);
+    assert.equal(savedSession.userId, databaseUser.id);
+    assert.ok(savedSession.expiresAt instanceof Date);
+    assert.equal(Math.floor(savedSession.expiresAt.getTime() / 1000), claims.exp);
+    assert.equal(claims.exp - claims.iat, TOKEN_TTL_SECONDS);
 
     await assert.rejects(login({ email: "person@example.com", password: "WrongPassword123!" }), (error) => error instanceof AuthError && error.code === "INVALID_CREDENTIALS");
     databaseUser = { ...databaseUser, isEmailVerified: false };
@@ -106,6 +334,7 @@ test("login issues a session only for an active, verified database user", async 
     await assert.rejects(login({ email: "person@example.com", password }), (error) => error instanceof AuthError && error.code === "INVALID_CREDENTIALS");
   } finally {
     prisma.users.findUnique = originalFindUnique;
+    prisma.userSession.create = originalSessionCreate;
     if (previousSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = previousSecret;
   }
@@ -119,25 +348,223 @@ test("versioned account documents are served by the backend source of truth", ()
   assert.ok(documents.privacy.sections.some((section) => section.heading === "Storage and retention"));
 });
 
-test("IP rate limiter blocks requests after its configured budget", () => {
-  resetRateLimitsForTests();
-  const middleware = rateLimit({ windowMs: 60_000, max: 1, keyPrefix: "test" });
-  const request = { ip: "127.0.0.1", socket: { remoteAddress: "127.0.0.1" } };
+test("shared rate limit middleware returns 429 across app instances and ignores spoofed headers", async () => {
+  // Dua middleware instance berbagi counter yang sama, mirip dua server dengan satu Postgres store.
+  const sharedCounts = new Map();
+  const makeSharedStore = () => ({
+    async consume(key) {
+      const count = (sharedCounts.get(key) || 0) + 1;
+      sharedCounts.set(key, count);
+      if (count > 1) throw { msBeforeNext: 4200 };
+    },
+  });
+  const firstInstanceLimiter = rateLimit({ windowMs: 60_000, max: 1, keyPrefix: "test", limiter: makeSharedStore() });
+  const secondInstanceLimiter = rateLimit({ windowMs: 60_000, max: 1, keyPrefix: "test", limiter: makeSharedStore() });
+  const request = { ip: "192.0.2.10", headers: { "x-forwarded-for": "198.51.100.1" }, socket: { remoteAddress: "192.0.2.10" } };
   let continued = 0;
-  const firstResponse = { set() { return this; }, status() { return this; }, json() { return this; } };
-  middleware(request, firstResponse, () => continued++);
   let status = 0;
   let body;
-  const secondResponse = {
-    set() { return this; },
+  let retryAfter;
+  const response = {
+    set(name, value) { if (name === "Retry-After") retryAfter = value; return this; },
     status(value) { status = value; return this; },
     json(value) { body = value; return this; },
   };
-  middleware(request, secondResponse, () => continued++);
+
+  await firstInstanceLimiter(request, response, () => continued++);
+  await secondInstanceLimiter({ ...request, headers: { "x-forwarded-for": "203.0.113.9" } }, response, () => continued++);
   assert.equal(continued, 1);
   assert.equal(status, 429);
   assert.equal(body.error.code, "RATE_LIMITED");
-  resetRateLimitsForTests();
+  assert.equal(retryAfter, "5");
+});
+
+test("rate limit store failures fail closed with 503 instead of falling back to memory", async () => {
+  // Simulasikan Postgres putus; request sensitif jangan diterusin tanpa limiter.
+  const middleware = rateLimit({
+    windowMs: 60_000,
+    max: 1,
+    keyPrefix: "test_failure",
+    limiter: { async consume() { throw new Error("store unavailable"); } },
+  });
+  let status = 0;
+  let code;
+  let continued = false;
+  const response = {
+    status(value) { status = value; return this; },
+    json(value) { code = value.error.code; return this; },
+  };
+  await middleware({ ip: "192.0.2.10" }, response, () => { continued = true; });
+  assert.equal(status, 503);
+  assert.equal(code, "RATE_LIMITER_UNAVAILABLE");
+  assert.equal(continued, false);
+});
+
+test("login account rate-limit keys normalize email without exposing it", () => {
+  // Huruf besar dan spasi nggak bikin counter baru, tapi emailnya sendiri nggak jadi key tabel.
+  const key = accountRateLimitKey(" Person@Example.com ", secret);
+  assert.equal(key, accountRateLimitKey("person@example.com", secret));
+  assert.notEqual(key, "person@example.com");
+  assert.notEqual(key, accountRateLimitKey("person@example.com", `${secret}-different`));
+});
+
+test("trusted proxy configuration is opt-in and rejects broad wildcard settings", () => {
+  // Tanpa proxy setting, req.ip tetap berasal dari koneksi langsung.
+  const baseEnv = {
+    DATABASE_URL: "postgresql://user:pass@localhost:5432/getlens",
+    SMTP_HOST: "smtp.example.com",
+    SMTP_USER: "sender@example.com",
+    SMTP_PASS: "test-password",
+    EMAIL_FROM: "GetLens <sender@example.com>",
+    OTP_SECRET: secret,
+    JWT_SECRET: secret,
+    APP_URL: "http://localhost:3000",
+  };
+  assert.deepEqual(validateEnvironment(baseEnv).trustedProxyIps, []);
+  assert.deepEqual(validateEnvironment({ ...baseEnv, TRUSTED_PROXY_IPS: "10.0.0.8, 10.0.0.9" }).trustedProxyIps, ["10.0.0.8", "10.0.0.9"]);
+  assert.throws(() => validateEnvironment({ ...baseEnv, TRUSTED_PROXY_IPS: "*" }), /spesifik/i);
+});
+
+test("inventory validators ignore client role fields and reject unsafe unit status changes", () => {
+  // Role dari browser diabaikan; data produk cuma berisi field katalog yang divalidasi.
+  const product = validateProductInput({
+    name: "Sony A7 III",
+    category: "CAMERA",
+    description: "Kamera mirrorless untuk kebutuhan foto.",
+    pricePerDay: 150000,
+    role: "ADMIN",
+    isArchived: true,
+  });
+  assert.equal(product.pricePerDay, "150000");
+  assert.equal("role" in product, false);
+  assert.equal("isArchived" in product, false);
+
+  // Kode unit dinormalisasi, sementara status awal tetap ditentukan backend.
+  assert.equal(validateUnitCreateInput({ code: "cam-a001", status: "BORROWED" }).code, "CAM-A001");
+  assert.throws(() => validateUnitUpdateInput({ status: "BORROWED", reason: "langsung aja" }), (error) => error instanceof HttpError && error.status === 400);
+  assert.throws(() => validateUnitUpdateInput({ status: "AVAILABLE", reason: "balik stok" }), (error) => error instanceof HttpError && error.status === 400);
+  assert.throws(() => validateUnitUpdateInput({ status: "MAINTENANCE" }), (error) => error instanceof HttpError && error.status === 400);
+});
+
+test("package validators enforce bounded composition and ignore client-controlled fields", () => {
+  // Payload paket cuma menyimpan field yang ditentukan server; role dan status arsip diabaikan.
+  const packageData = validatePackageInput({ name: "Kit Pemula", pricePerDay: 250000, role: "ADMIN", isArchived: true });
+  assert.equal(packageData.name, "Kit Pemula");
+  assert.equal(packageData.pricePerDay, "250000");
+  assert.equal("role" in packageData, false);
+  assert.equal("isArchived" in packageData, false);
+  assert.deepEqual(validatePackageItems({ items: [{ productId: "product-a", quantity: 2 }] }), [{ productId: "product-a", quantity: 2 }]);
+  assert.throws(() => validatePackageItems({ items: [{ productId: "product-a", quantity: 1 }, { productId: "product-a", quantity: 2 }] }), (error) => error instanceof HttpError && error.status === 400);
+  assert.throws(() => validatePackageItems({ items: [{ productId: "product-a", quantity: 0 }] }), (error) => error instanceof HttpError && error.status === 400);
+});
+
+test("dashboard inventory KPIs come from database aggregates and future metrics stay unavailable", async () => {
+  // Mock angka database supaya dashboard nggak nyelipin angka contoh.
+  const originalTransaction = prisma.$transaction;
+  prisma.$transaction = async (callback, options) => {
+    assert.equal(options.isolationLevel, "RepeatableRead");
+    return callback({
+      product: { count: async () => 3 },
+      physicalUnit: {
+        count: async () => 9,
+        groupBy: async () => [
+          { status: "AVAILABLE", _count: { _all: 4 } },
+          { status: "BORROWED", _count: { _all: 2 } },
+          { status: "MAINTENANCE", _count: { _all: 1 } },
+          { status: "INACTIVE", _count: { _all: 2 } },
+        ],
+      },
+    });
+  };
+
+  try {
+    const dashboard = await getAdminDashboard();
+    assert.deepEqual(dashboard.inventory, {
+      totalProducts: 3,
+      totalPhysicalUnits: 9,
+      availableUnits: 4,
+      borrowedUnits: 2,
+      maintenanceUnits: 1,
+    });
+    assert.equal(dashboard.borrowing, null);
+    assert.equal(dashboard.financials, null);
+    assert.ok(dashboard.unavailableMetrics.includes("rentalRevenue"));
+  } finally {
+    // Balikin Prisma client mock biar test selanjutnya tetap terisolasi.
+    prisma.$transaction = originalTransaction;
+  }
+});
+
+test("a product with borrowed units cannot be archived", async () => {
+  // Pastikan check unit pinjaman terjadi sebelum produk diarsipkan.
+  const originalTransaction = prisma.$transaction;
+  let productUpdated = false;
+  prisma.$transaction = async (callback) => callback({
+    $queryRaw: async () => [],
+    product: {
+      findUnique: async () => ({ id: "product-1", isArchived: false }),
+      update: async () => { productUpdated = true; return { id: "product-1", isArchived: true }; },
+    },
+    physicalUnit: { count: async () => 1 },
+  });
+
+  try {
+    await assert.rejects(archiveProduct("product-1"), (error) => error instanceof HttpError && error.status === 409);
+    assert.equal(productUpdated, false);
+  } finally {
+    // Pulihkan transaksi Prisma setelah simulasi aturan arsip selesai.
+    prisma.$transaction = originalTransaction;
+  }
+});
+
+test("a borrowed unit cannot be edited through the inventory status endpoint", async () => {
+  // Row lock dan lookup mengembalikan BORROWED; service harus berhenti sebelum update.
+  const originalTransaction = prisma.$transaction;
+  let unitUpdated = false;
+  prisma.$transaction = async (callback) => callback({
+    $queryRaw: async () => [],
+    physicalUnit: {
+      findUnique: async () => ({ id: "unit-1", status: "BORROWED", condition: "GOOD" }),
+      update: async () => { unitUpdated = true; return {}; },
+    },
+  });
+
+  try {
+    await assert.rejects(
+      updatePhysicalUnit("unit-1", { condition: "DAMAGED", reason: "catatan pemeriksaan" }, "admin-1"),
+      (error) => error instanceof HttpError && error.status === 409,
+    );
+    assert.equal(unitUpdated, false);
+  } finally {
+    // Balikin Prisma transaction handler biar state test lain nggak kecampur.
+    prisma.$transaction = originalTransaction;
+  }
+});
+
+test("a unit marked lost is moved out of rentable inventory", async () => {
+  // Status akhir dihitung backend supaya kondisi LOST nggak tetap kebaca tersedia.
+  const originalTransaction = prisma.$transaction;
+  let savedData;
+  let historyData;
+  prisma.$transaction = async (callback) => callback({
+    $queryRaw: async () => [],
+    physicalUnit: {
+      findUnique: async () => ({ id: "unit-lost", status: "AVAILABLE", condition: "GOOD", code: "CAM-A001", serialNumber: null, notes: null }),
+      update: async ({ data }) => { savedData = data; return { id: "unit-lost", status: data.status, condition: data.condition }; },
+    },
+    inventoryUnitHistory: { create: async ({ data }) => { historyData = data; return data; } },
+  });
+
+  try {
+    const unit = await updatePhysicalUnit("unit-lost", { condition: "LOST", reason: "Unit belum kembali" }, "admin-1");
+    assert.equal(unit.status, "INACTIVE");
+    assert.equal(savedData.status, "INACTIVE");
+    assert.equal(historyData.action, "STATUS_CHANGED");
+    assert.equal(historyData.performedById, "admin-1");
+  } finally {
+    // Pulihkan transaksi asli setelah cek aturan kondisi selesai.
+    prisma.$transaction = originalTransaction;
+  }
 });
 
 test("auth services reject malformed input before touching PostgreSQL", async () => {

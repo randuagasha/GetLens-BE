@@ -1,6 +1,6 @@
-import { login, register, resendVerification, verifyEmail, AuthError } from "../services/auth.service.js";
+import { login, register, resendVerification, verifyEmail, revokeSession, AuthError } from "../services/auth.service.js";
 import { publicAgreementDocuments } from "../services/agreements.js";
-import { clearSessionCookie, sessionCookie } from "../utils/session.js";
+import { clearSessionCookie, getSessionToken, sessionCookie, verifySessionToken } from "../utils/session.js";
 
 function fail(res, error) {
   const known = error instanceof AuthError;
@@ -44,9 +44,17 @@ export async function loginController(req, res) {
   } catch (error) { return fail(res, error); }
 }
 
-export function logoutController(_req, res) {
-  res.setHeader("Set-Cookie", clearSessionCookie());
-  return res.json({ message: "Anda telah keluar." });
+export async function logoutController(req, res) {
+  try {
+    // Token tidak valid atau sudah kedaluwarsa tak bisa dipakai lagi, jadi cukup bersihkan cookie.
+    const claims = verifySessionToken(getSessionToken(req.headers.cookie));
+    if (claims) {
+      // Cabut dulu di database; baru setelah sukses beri tahu browser untuk menghapus cookie.
+      await revokeSession(claims.sub, claims.sid);
+    }
+    res.setHeader("Set-Cookie", clearSessionCookie());
+    return res.json({ message: "Anda telah keluar." });
+  } catch (error) { return fail(res, error); }
 }
 
 export function meController(req, res) {

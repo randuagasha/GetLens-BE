@@ -33,7 +33,15 @@ export function validateEnvironment(env = process.env) {
     throw new Error("SMTP_PORT must be a valid port number");
   }
 
-  return { appUrl: appUrl.origin, smtpPort };
+  // Proxy cuma dipercaya kalau alamatnya disebut satu-satu; wildcard sengaja ditolak.
+  const trustedProxyIps = env.TRUSTED_PROXY_IPS?.trim()
+    ? env.TRUSTED_PROXY_IPS.split(",").map((address) => address.trim())
+    : [];
+  if (trustedProxyIps.some((address) => !address || address === "*" || address.endsWith("/0"))) {
+    throw new Error("TRUSTED_PROXY_IPS harus berisi alamat proxy tepercaya yang spesifik");
+  }
+
+  return { appUrl: appUrl.origin, smtpPort, trustedProxyIps };
 }
 
 export const authConfig = validateEnvironment();

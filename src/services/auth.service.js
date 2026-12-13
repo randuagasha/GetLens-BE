@@ -4,7 +4,7 @@ import { sendVerificationEmail } from "./email.service.js";
 import { AGREEMENT_VERSIONS } from "./agreements.js";
 import { hashPassword, needsPasswordRehash, validatePassword, verifyPassword } from "../utils/password.js";
 import { generateOtp, hashOtp, verifyOtpHash, OTP_COOLDOWN_MS, OTP_MAX_ATTEMPTS, OTP_TTL_MS } from "../utils/otp.js";
-import { createSessionToken } from "../utils/session.js";
+import { createSessionToken, TOKEN_TTL_SECONDS } from "../utils/session.js";
 
 export class AuthError extends Error {
   constructor(code, message, status = 400) {
@@ -213,14 +213,44 @@ export async function login({ email, password }) {
       data: { password: upgradedPassword },
     });
   }
-  return { user: safeUser(user), token: createSessionToken(user) };
+  // Bikin ID baru untuk login ini, lalu simpan dulu sebelum token dikirim ke browser.
+  const sessionId = randomUUID();
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const token = createSessionToken(user, sessionId, nowSeconds);
+  await prisma.userSession.create({
+    data: {
+      id: sessionId,
+      userId: user.id,
+      expiresAt: new Date((nowSeconds + TOKEN_TTL_SECONDS) * 1000),
+    },
+  });
+  return { user: safeUser(user), token };
 }
 
-export async function findSessionUser(userId) {
-  const user = await prisma.users.findUnique({
-    where: { id: userId },
-    select: { id: true, email: true, role: true, isEmailVerified: true, isActive: true },
+// Validasi session dan user dalam satu query supaya revoke/status akun langsung berlaku.
+export async function findSessionUser(userId, sessionId, now = new Date()) {
+  if (typeof userId !== "string" || typeof sessionId !== "string" || !sessionId) return null;
+  const session = await prisma.userSession.findUnique({
+    where: { id: sessionId },
+    select: {
+      userId: true,
+      expiresAt: true,
+      revokedAt: true,
+      user: { select: { id: true, email: true, role: true, isEmailVerified: true, isActive: true } },
+    },
   });
+  // Cek semua batas session sebelum mengembalikan identitas tepercaya.
+  if (!session || session.userId !== userId || session.revokedAt || session.expiresAt <= now) return null;
+  const user = session.user;
   if (!user || !user.isActive || !user.isEmailVerified) return null;
   return safeUser(user);
+}
+
+// Update bersyarat bikin logout berulang aman dan tidak mengubah sesi user lain.
+export async function revokeSession(userId, sessionId, now = new Date()) {
+  if (typeof userId !== "string" || typeof sessionId !== "string" || !sessionId) return { count: 0 };
+  return prisma.userSession.updateMany({
+    where: { id: sessionId, userId, revokedAt: null },
+    data: { revokedAt: now },
+  });
 }

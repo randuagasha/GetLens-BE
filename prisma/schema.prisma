@@ -22,6 +22,37 @@ enum AgreementType {
   PRIVACY_POLICY
 }
 
+// Kategori katalog disimpan sebagai enum biar filter admin konsisten.
+enum ProductCategory {
+  CAMERA
+  LENS
+  TRIPOD
+  ACCESSORY
+}
+
+// Status unit fisik dipisah dari jenis produk karena tiap barang punya kondisi sendiri.
+enum PhysicalUnitStatus {
+  AVAILABLE
+  BORROWED
+  MAINTENANCE
+  INACTIVE
+}
+
+enum PhysicalUnitCondition {
+  NEW
+  GOOD
+  FAIR
+  DAMAGED
+  LOST
+}
+
+enum InventoryHistoryAction {
+  CREATED
+  UPDATED
+  STATUS_CHANGED
+  CONDITION_CHANGED
+}
+
 model Users {
   id                 String              @id @default(uuid())
   email              String              @unique
@@ -31,11 +62,121 @@ model Users {
   isActive           Boolean             @default(true)
   emailVerifications EmailVerification[]
   agreements         UserAgreement[]
+  sessions           UserSession[]
+  inventoryActions   InventoryUnitHistory[] @relation("InventoryHistoryActor")
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt
 
   @@index([role])
   @@index([isActive])
+}
+
+// Satu baris mewakili satu login; sid-nya juga ikut ditandatangani di token.
+model UserSession {
+  id        String    @id @default(uuid())
+  userId    String
+  user      Users     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime  @default(now())
+  expiresAt DateTime
+  revokedAt DateTime?
+
+  // Index ini bantu validasi session per user dan beres-beres session kedaluwarsa.
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+// Counter shared ini dipakai library limiter; key berisi prefix dan identifier klien.
+model RateLimitRecord {
+  key    String @id @db.VarChar(255)
+  points Int    @default(0)
+  expire BigInt?
+
+  // Biar pembersihan counter kedaluwarsa nggak perlu nyapu seluruh tabel.
+  @@index([expire])
+}
+
+// Product menyimpan tipe barang di katalog; stok fisik ada di PhysicalUnit.
+model Product {
+  id                 String             @id @default(uuid())
+  name               String             @db.VarChar(120)
+  category           ProductCategory
+  description        String             @db.VarChar(3000)
+  specification      String?            @db.VarChar(500)
+  pricePerDay        Decimal            @db.Decimal(12, 2)
+  imageUrl           String?            @db.VarChar(2048)
+  isArchived         Boolean            @default(false)
+  units              PhysicalUnit[]
+  packageComponents  RentalPackageItem[]
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  @@index([category, isArchived])
+  @@index([isArchived, updatedAt])
+}
+
+// Paket cuma nyimpen komposisi dan harga; unit fisik tetap dikelola terpisah.
+model RentalPackage {
+  id          String              @id @default(uuid())
+  name        String              @db.VarChar(120)
+  note        String?             @db.VarChar(1000)
+  pricePerDay Decimal             @db.Decimal(12, 2)
+  imageUrl    String?             @db.VarChar(2048)
+  isActive    Boolean             @default(true)
+  isArchived  Boolean             @default(false)
+  items       RentalPackageItem[]
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  @@index([isArchived, isActive, updatedAt])
+}
+
+// Satu produk muncul sekali per paket, dengan jumlah yang wajib positif.
+model RentalPackageItem {
+  packageId String
+  package   RentalPackage @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  productId String
+  product   Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
+  quantity  Int
+
+  @@id([packageId, productId])
+  @@index([productId])
+}
+
+// Unit fisik punya kode sendiri dan nggak dianggap stok kalau statusnya bukan AVAILABLE.
+model PhysicalUnit {
+  id             String                 @id @default(uuid())
+  productId      String
+  product        Product                @relation(fields: [productId], references: [id], onDelete: Restrict)
+  code           String                 @unique @db.VarChar(50)
+  serialNumber   String?                @unique @db.VarChar(120)
+  status         PhysicalUnitStatus     @default(AVAILABLE)
+  condition      PhysicalUnitCondition  @default(NEW)
+  notes          String?                @db.VarChar(1000)
+  histories      InventoryUnitHistory[]
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  @@index([productId, status])
+  @@index([status, condition])
+}
+
+// Riwayat ini bikin perubahan stok dan kondisi bisa ditelusuri ke admin pelakunya.
+model InventoryUnitHistory {
+  id                String                 @id @default(uuid())
+  unitId            String
+  unit              PhysicalUnit           @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  performedById     String
+  performedBy       Users                  @relation("InventoryHistoryActor", fields: [performedById], references: [id], onDelete: Restrict)
+  action            InventoryHistoryAction
+  oldStatus         PhysicalUnitStatus?
+  newStatus         PhysicalUnitStatus?
+  oldCondition      PhysicalUnitCondition?
+  newCondition      PhysicalUnitCondition?
+  note              String?                @db.VarChar(1000)
+  createdAt         DateTime               @default(now())
+
+  @@index([unitId, createdAt])
+  @@index([performedById, createdAt])
 }
 
 model UserAgreement {
