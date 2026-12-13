@@ -127,6 +127,9 @@ export async function archiveProduct(productId) {
         // Paket aktif juga butuh produk ini, jadi arsipkan paketnya dulu kalau memang mau menutup produk.
         const activePackages = await tx.rentalPackageItem.count({ where: { productId, package: { isActive: true, isArchived: false } } });
         if (activePackages > 0) conflict("Produk masih dipakai paket aktif.");
+        // Pengajuan yang belum selesai tetap perlu dipertahankan agar admin bisa review permintaannya.
+        const openBorrowings = await tx.borrowingItem.count({ where: { productId, borrowing: { status: { notIn: ["REJECTED", "COMPLETED", "CANCELLED"] } } } });
+        if (openBorrowings > 0) conflict("Produk masih tercatat di permintaan peminjaman yang belum selesai.");
       return tx.product.update({ where: { id: productId }, data: { isArchived: true } });
     });
   } catch (error) {
@@ -193,6 +196,13 @@ export async function updatePhysicalUnit(unitId, input, adminId) {
       if (!current) missing("Unit fisik tidak ditemukan.");
       const wantsStateChange = data.status !== undefined || data.condition !== undefined;
       if (current.status === "BORROWED" && wantsStateChange) conflict("Unit yang sedang dipinjam nggak bisa diubah status atau kondisinya.");
+      if (wantsStateChange) {
+        // Unit yang sudah dialokasikan untuk rentang aktif nggak boleh diubah diam-diam.
+        const activeAllocation = await tx.borrowingAllocation.count({
+          where: { physicalUnitId: unitId, releasedAt: null, borrowing: { status: { in: ["APPROVED_AWAITING_PAYMENT", "PAID", "PREPARING", "READY_FOR_PICKUP", "BORROWED", "RETURN_PENDING_INSPECTION", "OVERDUE"] }, rentalEndAt: { gt: new Date() } } },
+        });
+        if (activeAllocation > 0) conflict("Unit sudah dialokasikan ke peminjaman yang belum selesai.");
+      }
 
       // Kondisi rusak/kehilangan otomatis mengeluarkan unit dari stok siap pinjam.
       const nextCondition = data.condition ?? current.condition;

@@ -63,6 +63,7 @@ export async function updatePackage(packageId, input) {
   const data = validatePackageInput(input, { partial: true });
   try {
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "RentalPackage" WHERE "id" = ${packageId} FOR UPDATE`;
       const current = await tx.rentalPackage.findUnique({ where: { id: packageId }, include: { items: { select: { productId: true } } } });
       if (!current) missing("Paket tidak ditemukan.");
       if (current.isArchived) conflict("Paket yang sudah diarsipkan nggak bisa diedit.");
@@ -77,6 +78,7 @@ export async function replacePackageItems(packageId, input) {
   const items = validatePackageItems(input);
   try {
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "RentalPackage" WHERE "id" = ${packageId} FOR UPDATE`;
       const current = await tx.rentalPackage.findUnique({ where: { id: packageId }, select: { id: true, isActive: true, isArchived: true } });
       if (!current) missing("Paket tidak ditemukan.");
       if (current.isArchived) conflict("Paket yang sudah diarsipkan nggak bisa diubah.");
@@ -97,6 +99,7 @@ export async function setPackageStatus(packageId, isActive) {
   if (typeof isActive !== "boolean") throw new HttpError(400, "INVALID_INPUT", "Status aktif paket tidak valid.");
   try {
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "RentalPackage" WHERE "id" = ${packageId} FOR UPDATE`;
       const current = await tx.rentalPackage.findUnique({ where: { id: packageId }, include: { items: { select: { productId: true } } } });
       if (!current) missing("Paket tidak ditemukan.");
       if (current.isArchived && isActive) conflict("Paket yang sudah diarsipkan nggak bisa diaktifkan.");
@@ -113,6 +116,7 @@ export async function setPackageStatus(packageId, isActive) {
 export async function archivePackage(packageId) {
   try {
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "RentalPackage" WHERE "id" = ${packageId} FOR UPDATE`;
       const current = await tx.rentalPackage.findUnique({ where: { id: packageId }, select: { id: true, isArchived: true } });
       if (!current) missing("Paket tidak ditemukan.");
       if (current.isArchived) return tx.rentalPackage.findUnique({ where: { id: packageId }, include: packageInclude });

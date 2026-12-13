@@ -53,6 +53,21 @@ enum InventoryHistoryAction {
   CONDITION_CHANGED
 }
 
+// Status lengkapnya disiapin buat approval, pembayaran, serah-terima, dan pengembalian.
+enum BorrowingStatus {
+  PENDING_REVIEW
+  APPROVED_AWAITING_PAYMENT
+  REJECTED
+  PAID
+  PREPARING
+  READY_FOR_PICKUP
+  BORROWED
+  RETURN_PENDING_INSPECTION
+  COMPLETED
+  CANCELLED
+  OVERDUE
+}
+
 model Users {
   id                 String              @id @default(uuid())
   email              String              @unique
@@ -64,6 +79,9 @@ model Users {
   agreements         UserAgreement[]
   sessions           UserSession[]
   inventoryActions   InventoryUnitHistory[] @relation("InventoryHistoryActor")
+  borrowings         Borrowing[]
+  borrowingDecisions Borrowing[]            @relation("BorrowingDecisionActor")
+  borrowingHistory   BorrowingStatusHistory[] @relation("BorrowingHistoryActor")
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt
 
@@ -107,6 +125,7 @@ model Product {
   isArchived         Boolean            @default(false)
   units              PhysicalUnit[]
   packageComponents  RentalPackageItem[]
+  borrowingItems     BorrowingItem[]
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 
@@ -124,6 +143,7 @@ model RentalPackage {
   isActive    Boolean             @default(true)
   isArchived  Boolean             @default(false)
   items       RentalPackageItem[]
+  borrowings  Borrowing[]
   createdAt   DateTime            @default(now())
   updatedAt   DateTime            @updatedAt
 
@@ -153,11 +173,85 @@ model PhysicalUnit {
   condition      PhysicalUnitCondition  @default(NEW)
   notes          String?                @db.VarChar(1000)
   histories      InventoryUnitHistory[]
+  borrowingAllocations BorrowingAllocation[]
   createdAt      DateTime               @default(now())
   updatedAt      DateTime               @updatedAt
 
   @@index([productId, status])
   @@index([status, condition])
+}
+
+// Pengajuan nyimpen harga dan rentang tanggal saat dibuat biar perubahan katalog nggak ngubah tagihan lama.
+model Borrowing {
+  id                   String                  @id @default(uuid())
+  userId               String
+  user                 Users                   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  packageId            String?
+  package              RentalPackage?          @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  packageNameSnapshot  String?                 @db.VarChar(120)
+  rentalStartAt        DateTime
+  rentalEndAt          DateTime
+  rentalDays           Int
+  dailyRateSnapshot    Decimal                 @db.Decimal(12, 2)
+  totalAmount          Decimal                 @db.Decimal(12, 2)
+  status               BorrowingStatus         @default(PENDING_REVIEW)
+  decisionReason       String?                 @db.VarChar(1000)
+  decidedById          String?
+  decidedBy            Users?                  @relation("BorrowingDecisionActor", fields: [decidedById], references: [id], onDelete: Restrict)
+  items                BorrowingItem[]
+  allocations          BorrowingAllocation[]
+  statusHistory        BorrowingStatusHistory[]
+  createdAt            DateTime                @default(now())
+  updatedAt            DateTime                @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@index([rentalStartAt, rentalEndAt])
+}
+
+// Harga, nama, dan kuantitas adalah snapshot supaya invoice lama tetap konsisten.
+model BorrowingItem {
+  id                  String    @id @default(uuid())
+  borrowingId         String
+  borrowing           Borrowing @relation(fields: [borrowingId], references: [id], onDelete: Restrict)
+  productId           String
+  product             Product   @relation(fields: [productId], references: [id], onDelete: Restrict)
+  productNameSnapshot String    @db.VarChar(120)
+  quantity            Int
+  dailyRateSnapshot   Decimal   @db.Decimal(12, 2)
+
+  @@index([borrowingId])
+  @@index([productId])
+}
+
+// Alokasi dicatat per unit supaya dua transaksi tidak bisa memegang barang fisik yang sama bersamaan.
+model BorrowingAllocation {
+  id             String        @id @default(uuid())
+  borrowingId    String
+  borrowing      Borrowing     @relation(fields: [borrowingId], references: [id], onDelete: Restrict)
+  physicalUnitId String
+  physicalUnit   PhysicalUnit  @relation(fields: [physicalUnitId], references: [id], onDelete: Restrict)
+  allocatedAt    DateTime      @default(now())
+  releasedAt     DateTime?
+
+  @@index([borrowingId])
+  @@index([physicalUnitId, releasedAt])
+}
+
+// Jejak transisi status mencatat admin atau user yang memicu perubahan.
+model BorrowingStatusHistory {
+  id             String          @id @default(uuid())
+  borrowingId    String
+  borrowing      Borrowing       @relation(fields: [borrowingId], references: [id], onDelete: Restrict)
+  performedById  String
+  performedBy    Users           @relation("BorrowingHistoryActor", fields: [performedById], references: [id], onDelete: Restrict)
+  fromStatus     BorrowingStatus?
+  toStatus       BorrowingStatus
+  note           String?         @db.VarChar(1000)
+  createdAt      DateTime        @default(now())
+
+  @@index([borrowingId, createdAt])
+  @@index([performedById, createdAt])
 }
 
 // Riwayat ini bikin perubahan stok dan kondisi bisa ditelusuri ke admin pelakunya.

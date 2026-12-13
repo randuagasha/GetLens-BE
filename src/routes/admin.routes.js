@@ -4,6 +4,7 @@ import { requireAuth } from "../middleware/require-auth.js";
 import { dashboardController } from "../controllers/admin.controller.js";
 import inventoryRoutes from "./admin-inventory.routes.js";
 import packageRoutes from "./admin-packages.routes.js";
+import borrowingRoutes from "./admin-borrowing.routes.js";
 
 const router = Router();
 
@@ -19,5 +20,6 @@ router.get("/me", (req, res) => {
 router.get("/dashboard", dashboardController);
 router.use("/inventory", inventoryRoutes);
 router.use("/packages", packageRoutes);
+router.use("/borrowings", borrowingRoutes);
 
 export default router;

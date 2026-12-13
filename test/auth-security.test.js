@@ -10,12 +10,14 @@ import { accountRateLimitKey, rateLimit } from "../src/middleware/rate-limit.js"
 import { validateEnvironment } from "../src/config/env.js";
 import { archiveProduct, getAdminDashboard, updatePhysicalUnit } from "../src/services/admin.service.js";
 import { validatePackageInput, validatePackageItems, validateProductInput, validateUnitCreateInput, validateUnitUpdateInput } from "../src/validators/admin.validators.js";
+import { validateBorrowingRequest } from "../src/validators/borrowing.validators.js";
 import { HttpError } from "../src/utils/http-error.js";
 import { requireAuth } from "../src/middleware/require-auth.js";
 import { requireAdmin } from "../src/middleware/require-admin.js";
 import { AuthError, findSessionUser, login, register, revokeSession, verifyEmail } from "../src/services/auth.service.js";
 import { logoutController } from "../src/controllers/auth.controller.js";
 import { prisma } from "../src/services/prisma.js";
+import { approveBorrowing, createBorrowing } from "../src/services/borrowing.service.js";
 
 const secret = "test-only-secret-with-more-than-thirty-two-bytes";
 
@@ -458,6 +460,100 @@ test("package validators enforce bounded composition and ignore client-controlle
   assert.throws(() => validatePackageItems({ items: [{ productId: "product-a", quantity: 0 }] }), (error) => error instanceof HttpError && error.status === 400);
 });
 
+test("borrowing request validator requires a real date range and fixed package composition", () => {
+  // Pilihan paket tidak bisa dicampur item buatan sendiri atau harga dari frontend.
+  const tomorrow = new Date();
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  const nextDay = new Date(tomorrow);
+  nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+  const request = validateBorrowingRequest({
+    packageId: "package-1",
+    rentalStartDate: tomorrow.toISOString().slice(0, 10),
+    rentalEndDate: nextDay.toISOString().slice(0, 10),
+    price: 1,
+    status: "PAID",
+    role: "ADMIN",
+  });
+  assert.equal(request.packageId, "package-1");
+  assert.equal(request.rentalDays, 1);
+  assert.equal("price" in request, false);
+  assert.throws(() => validateBorrowingRequest({ packageId: "package-1", items: [], rentalStartDate: tomorrow.toISOString().slice(0, 10), rentalEndDate: nextDay.toISOString().slice(0, 10) }), (error) => error instanceof HttpError && error.status === 400);
+});
+
+test("borrowing creation snapshots server prices and ignores client identity and payment claims", async () => {
+  // Mock hanya batas Prisma; nilai uang yang disimpan tetap dihitung dari katalog backend.
+  const originalTransaction = prisma.$transaction;
+  let createdData;
+  prisma.$transaction = async (callback) => callback({
+    $queryRaw: async () => [],
+    product: { findMany: async () => [{ id: "product-1", name: "Lensa", isArchived: false, pricePerDay: "1000.50" }] },
+    borrowing: { create: async ({ data }) => { createdData = data; return { id: "borrowing-1", ...data }; } },
+  });
+  const start = new Date();
+  start.setUTCDate(start.getUTCDate() + 2);
+  const end = new Date(start);
+  end.setUTCDate(end.getUTCDate() + 2);
+
+  try {
+    await createBorrowing("trusted-user-id", {
+      userId: "attacker-user-id", status: "PAID", totalAmount: 1,
+      rentalStartDate: start.toISOString().slice(0, 10),
+      rentalEndDate: end.toISOString().slice(0, 10),
+      items: [{ productId: "product-1", quantity: 2 }],
+    });
+    assert.equal(createdData.userId, "trusted-user-id");
+    assert.equal(createdData.statusHistory.create.toStatus, "PENDING_REVIEW");
+    assert.equal(createdData.dailyRateSnapshot, "2001.00");
+    assert.equal(createdData.totalAmount, "4002.00");
+  } finally {
+    // Pulihkan client database sesudah nilai snapshot diuji.
+    prisma.$transaction = originalTransaction;
+  }
+});
+
+test("borrowing approval skips units with overlapping reservations and allocates atomically", async () => {
+  // Dua calon unit tersedia, tapi satu sudah dipegang transaksi lain pada tanggal yang sama.
+  const originalTransaction = prisma.$transaction;
+  const start = new Date();
+  start.setUTCDate(start.getUTCDate() + 5);
+  const end = new Date(start);
+  end.setUTCDate(end.getUTCDate() + 2);
+  let allocations = [];
+  prisma.$transaction = async (callback, options) => {
+    assert.equal(options.isolationLevel, "ReadCommitted");
+    return callback({
+      $queryRaw: async () => [],
+      borrowing: {
+        findUnique: async () => ({ id: "borrowing-1", status: "PENDING_REVIEW", rentalStartAt: start, rentalEndAt: end, items: [{ productId: "product-1", quantity: 1, productNameSnapshot: "Lensa" }] }),
+        update: async ({ data }) => ({ id: "borrowing-1", ...data }),
+      },
+      product: { findMany: async () => [{ id: "product-1", isArchived: false }] },
+      physicalUnit: {
+        findMany: async () => [{ id: "unit-1" }, { id: "unit-2" }],
+        findUnique: async ({ where }) => ({ id: where.id, status: "AVAILABLE", condition: "GOOD" }),
+      },
+      borrowingAllocation: {
+        findFirst: async ({ where }) => {
+          assert.equal(where.borrowing.rentalStartAt.lt, end);
+          assert.equal(where.borrowing.rentalEndAt.gt, start);
+          return where.physicalUnitId === "unit-1" ? { id: "existing-allocation" } : null;
+        },
+        createMany: async ({ data }) => { allocations = data; return { count: data.length }; },
+      },
+      borrowingStatusHistory: { create: async () => ({}) },
+    });
+  };
+
+  try {
+    const result = await approveBorrowing("borrowing-1", "admin-1");
+    assert.equal(result.status, "APPROVED_AWAITING_PAYMENT");
+    assert.deepEqual(allocations, [{ borrowingId: "borrowing-1", physicalUnitId: "unit-2" }]);
+  } finally {
+    // Mock transaksi cuma hidup selama tes ini.
+    prisma.$transaction = originalTransaction;
+  }
+});
+
 test("dashboard inventory KPIs come from database aggregates and future metrics stay unavailable", async () => {
   // Mock angka database supaya dashboard nggak nyelipin angka contoh.
   const originalTransaction = prisma.$transaction;
@@ -552,6 +648,7 @@ test("a unit marked lost is moved out of rentable inventory", async () => {
       findUnique: async () => ({ id: "unit-lost", status: "AVAILABLE", condition: "GOOD", code: "CAM-A001", serialNumber: null, notes: null }),
       update: async ({ data }) => { savedData = data; return { id: "unit-lost", status: data.status, condition: data.condition }; },
     },
+    borrowingAllocation: { count: async () => 0 },
     inventoryUnitHistory: { create: async ({ data }) => { historyData = data; return data; } },
   });
 
