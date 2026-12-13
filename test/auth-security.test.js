@@ -17,9 +17,9 @@ import { requireAdmin } from "../src/middleware/require-admin.js";
 import { AuthError, findSessionUser, login, register, revokeSession, verifyEmail } from "../src/services/auth.service.js";
 import { logoutController } from "../src/controllers/auth.controller.js";
 import { prisma } from "../src/services/prisma.js";
-import { approveBorrowing, createBorrowing } from "../src/services/borrowing.service.js";
+import { approveBorrowing, createBorrowing, getUserBorrowing } from "../src/services/borrowing.service.js";
 import { createPaymentSession, processXenditWebhook, safeCallbackToken, validateWebhookShape } from "../src/services/payment.service.js";
-import { getXenditConfig } from "../src/config/xendit.js";
+import { getXenditPaymentSessionConfig, getXenditWebhookConfig } from "../src/config/xendit.js";
 
 const secret = "test-only-secret-with-more-than-thirty-two-bytes";
 
@@ -128,11 +128,29 @@ test("admin authorization trusts the database role, not request role claims", as
     else process.env.JWT_SECRET = previousSecret;
   }
 
-  // ADMIN yang sudah lolos autentikasi boleh lanjut ke endpoint admin.
-  const adminRequest = { authUser: { id: "admin-1", role: "ADMIN" } };
-  let adminContinued = false;
-  requireAdmin(adminRequest, { status() { return this; }, json() { return this; } }, () => { adminContinued = true; });
-  assert.equal(adminContinued, true);
+  // ADMIN dites lewat session dan role mock database, tanpa akun production.
+  const originalAdminSessionFindUnique = prisma.userSession.findUnique;
+  const previousAdminTestSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = secret;
+  try {
+    const adminToken = createSessionToken({ id: "admin-1", role: "USER" }, "session-admin-db-role", Math.floor(Date.now() / 1000), secret);
+    prisma.userSession.findUnique = async () => ({
+      userId: "admin-1", expiresAt: new Date(Date.now() + 60_000), revokedAt: null,
+      user: { id: "admin-1", email: "admin@example.com", role: "ADMIN", isEmailVerified: true, isActive: true },
+    });
+    const adminRequest = { headers: { cookie: `getlens_session=${adminToken}` } };
+    let adminContinued = false;
+    await requireAuth(adminRequest, { status() { return this; }, json() { return this; } }, () => {
+      requireAdmin(adminRequest, { status() { return this; }, json() { return this; } }, () => { adminContinued = true; });
+    });
+    assert.equal(adminRequest.authUser.role, "ADMIN");
+    assert.equal(adminContinued, true);
+  } finally {
+    // Reset mock dan key walau assertion gagal, biar test lain nggak kecipratan state.
+    prisma.userSession.findUnique = originalAdminSessionFindUnique;
+    if (previousAdminTestSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousAdminTestSecret;
+  }
 
   // Kalau guard kepanggil tanpa identitas terverifikasi, tetap balas 401.
   let anonymousStatus = 0;
@@ -328,6 +346,13 @@ test("login issues a session only for an active, verified database user", async 
     assert.ok(savedSession.expiresAt instanceof Date);
     assert.equal(Math.floor(savedSession.expiresAt.getTime() / 1000), claims.exp);
     assert.equal(claims.exp - claims.iat, TOKEN_TTL_SECONDS);
+
+    // Login ADMIN mengambil role dari row database dan tetap membuat session normal.
+    databaseUser = { ...databaseUser, role: "ADMIN" };
+    const adminResult = await login({ email: "person@example.com", password });
+    assert.equal(adminResult.user.role, "ADMIN");
+    assert.equal("role" in verifySessionToken(adminResult.token, Math.floor(Date.now() / 1000), process.env.JWT_SECRET), false);
+    databaseUser = { ...databaseUser, role: "USER" };
 
     await assert.rejects(login({ email: "person@example.com", password: "WrongPassword123!" }), (error) => error instanceof AuthError && error.code === "INVALID_CREDENTIALS");
     databaseUser = { ...databaseUser, isEmailVerified: false };
@@ -556,15 +581,61 @@ test("borrowing approval skips units with overlapping reservations and allocates
   }
 });
 
-test("Xendit config requires server secrets and an HTTPS return URL", () => {
-  // Kunci Xendit tidak diwajibkan saat startup, tapi endpoint pembayaran wajib punya konfigurasi lengkap.
-  assert.throws(() => getXenditConfig({}), (error) => error instanceof HttpError && error.status === 503);
-  assert.throws(() => getXenditConfig({ XENDIT_SECRET_KEY: "secret", XENDIT_WEBHOOK_TOKEN: "token", XENDIT_RETURN_URL: "http://localhost/return" }), (error) => error instanceof HttpError && error.status === 503);
-  assert.equal(getXenditConfig({ XENDIT_SECRET_KEY: "secret", XENDIT_WEBHOOK_TOKEN: "token", XENDIT_RETURN_URL: "https://getlens.example/payment/return" }).returnUrl, "https://getlens.example/payment/return");
+test("user borrowing lookup scopes the database query to the authenticated owner", async () => {
+  // Filter kepemilikan dipasang di query DB, bukan dipercayakan ke frontend.
+  const originalFindFirst = prisma.borrowing.findFirst;
+  let queryWhere;
+  prisma.borrowing.findFirst = async ({ where }) => {
+    queryWhere = where;
+    return { id: "borrowing-1", status: "PENDING_REVIEW", items: [], payments: [] };
+  };
+  try {
+    const result = await getUserBorrowing("borrowing-1", "owner-1");
+    assert.deepEqual(queryWhere, { id: "borrowing-1", userId: "owner-1" });
+    assert.equal(result.payment, null);
+  } finally {
+    prisma.borrowing.findFirst = originalFindFirst;
+  }
+});
+
+test("Xendit configuration is split by webhook and payment-session needs", () => {
+  // Webhook tidak bergantung pada URL redirect, sementara checkout tetap wajib pakai HTTPS.
+  assert.deepEqual(getXenditWebhookConfig({ XENDIT_SECRET_KEY: "test-secret", XENDIT_WEBHOOK_TOKEN: "test-token" }), { secretKey: "test-secret", webhookToken: "test-token" });
+  assert.throws(() => getXenditPaymentSessionConfig({ XENDIT_SECRET_KEY: "test-secret", XENDIT_WEBHOOK_TOKEN: "test-token" }), (error) => error instanceof HttpError && error.status === 503 && /XENDIT_RETURN_URL/.test(error.message));
+  assert.throws(() => getXenditPaymentSessionConfig({ XENDIT_SECRET_KEY: "test-secret", XENDIT_RETURN_URL: "http://localhost/return" }), (error) => error instanceof HttpError && error.status === 503);
+  assert.equal(getXenditPaymentSessionConfig({ XENDIT_SECRET_KEY: "test-secret", XENDIT_RETURN_URL: "https://getlens.example/payment/return" }).returnUrl, "https://getlens.example/payment/return");
+  assert.throws(() => getXenditWebhookConfig({ XENDIT_SECRET_KEY: "test-secret" }), (error) => error instanceof HttpError && error.status === 503);
   assert.equal(safeCallbackToken("callback-token", "callback-token"), true);
   assert.equal(safeCallbackToken("wrong-token", "callback-token"), false);
   assert.equal(validateWebhookShape({ event: "payment_session.completed", data: { payment_session_id: "ps-1", reference_id: "ref-1" } }).referenceId, "ref-1");
   assert.equal(validateWebhookShape({ event: "payment.capture", data: {} }), null);
+});
+
+test("payment webhook validates token and payload without requiring a return URL", async () => {
+  // Handler harus menolak token/payload salah sebelum menyentuh database atau Xendit API.
+  const oldConfig = Object.fromEntries(["XENDIT_SECRET_KEY", "XENDIT_WEBHOOK_TOKEN", "XENDIT_RETURN_URL"].map((key) => [key, process.env[key]]));
+  process.env.XENDIT_SECRET_KEY = "test-secret";
+  process.env.XENDIT_WEBHOOK_TOKEN = "test-token";
+  delete process.env.XENDIT_RETURN_URL;
+  try {
+    await assert.rejects(processXenditWebhook({ event: "payment_session.completed", data: { payment_session_id: "ps-1", reference_id: "ref-1" } }, "wrong-token"), (error) => error instanceof HttpError && error.status === 401);
+    await assert.rejects(processXenditWebhook({ event: "payment.capture", data: {} }, "test-token"), (error) => error instanceof HttpError && error.status === 400);
+  } finally {
+    for (const [key, value] of Object.entries(oldConfig)) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("payment-session creation returns a clear error when return URL is missing", async () => {
+  // Konfigurasi checkout gagal di awal, sebelum query database atau request provider.
+  const oldConfig = Object.fromEntries(["XENDIT_SECRET_KEY", "XENDIT_WEBHOOK_TOKEN", "XENDIT_RETURN_URL"].map((key) => [key, process.env[key]]));
+  process.env.XENDIT_SECRET_KEY = "test-secret";
+  process.env.XENDIT_WEBHOOK_TOKEN = "test-token";
+  delete process.env.XENDIT_RETURN_URL;
+  try {
+    await assert.rejects(createPaymentSession("borrowing-1", "user-1"), (error) => error instanceof HttpError && error.status === 503 && /XENDIT_RETURN_URL/.test(error.message));
+  } finally {
+    for (const [key, value] of Object.entries(oldConfig)) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
 });
 
 test("payment session uses database amount and stores only a validated checkout link", async () => {
@@ -597,6 +668,8 @@ test("payment session uses database amount and stores only a validated checkout 
     assert.equal(providerBody.amount, 1234.56);
     assert.equal(providerBody.currency, "IDR");
     assert.equal(providerBody.allow_save_payment_method, "DISABLED");
+    assert.equal(new URL(providerBody.success_return_url).searchParams.get("borrowingId"), "borrowing-1");
+    assert.equal(new URL(providerBody.cancel_return_url).searchParams.get("borrowingId"), "borrowing-1");
     assert.equal(createData.checkoutUrl, "https://checkout.xendit.co/sessions/ps-test-session");
   } finally {
     prisma.$transaction = originalTransaction;

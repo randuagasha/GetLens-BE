@@ -100,6 +100,23 @@ export async function getBorrowing(borrowingId) {
   return borrowing;
 }
 
+export async function getUserBorrowing(borrowingId, userId) {
+  // Pasangkan ID transaksi dengan user session; ID tebakan user lain selalu berakhir 404.
+  const borrowing = await prisma.borrowing.findFirst({
+    where: { id: borrowingId, userId },
+    select: {
+      id: true, status: true, rentalStartAt: true, rentalEndAt: true, rentalDays: true,
+      dailyRateSnapshot: true, totalAmount: true, packageNameSnapshot: true, createdAt: true,
+      package: { select: { id: true, name: true } },
+      items: { orderBy: { productNameSnapshot: "asc" }, select: { id: true, productNameSnapshot: true, quantity: true, dailyRateSnapshot: true } },
+      payments: { orderBy: { createdAt: "desc" }, take: 1, select: { id: true, amount: true, currency: true, status: true, paidAt: true, expiresAt: true, createdAt: true } },
+    },
+  });
+  if (!borrowing) missing("Peminjaman tidak ditemukan.");
+  const { payments, ...safeBorrowing } = borrowing;
+  return { ...safeBorrowing, payment: payments[0] || null };
+}
+
 async function lockProductRows(tx, productIds) {
   // Urutan lock konsisten biar dua approval paket dengan banyak komponen nggak deadlock.
   for (const id of [...new Set(productIds)].sort()) await tx.$queryRaw`SELECT "id" FROM "Product" WHERE "id" = ${id} FOR UPDATE`;

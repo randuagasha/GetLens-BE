@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { getXenditConfig } from "../config/xendit.js";
+import { getXenditPaymentSessionConfig, getXenditWebhookConfig } from "../config/xendit.js";
 import { prisma } from "./prisma.js";
 import { HttpError } from "../utils/http-error.js";
 
@@ -62,7 +62,7 @@ function paymentPublic(payment) {
 }
 
 export async function createPaymentSession(borrowingId, userId) {
-  const config = getXenditConfig();
+  const config = getXenditPaymentSessionConfig();
   let attempt;
   try {
     attempt = await prisma.$transaction(async (tx) => {
@@ -96,6 +96,9 @@ export async function createPaymentSession(borrowingId, userId) {
   if (attempt.existing) return paymentPublic(attempt.existing);
 
   const amount = Number(attempt.payment.amount);
+  // ID peminjaman ikut pada URL supaya halaman return tahu transaksi mana yang perlu dicek.
+  const returnUrl = new URL(config.returnUrl);
+  returnUrl.searchParams.set("borrowingId", borrowingId);
   const { response, payload } = await xenditRequest("/sessions", {
     method: "POST",
     secretKey: config.secretKey,
@@ -109,8 +112,8 @@ export async function createPaymentSession(borrowingId, userId) {
       country: "ID",
       locale: "id",
       description: `Pembayaran peminjaman GetLens ${borrowingId.slice(0, 8)}`,
-      success_return_url: config.returnUrl,
-      cancel_return_url: config.returnUrl,
+      success_return_url: returnUrl.toString(),
+      cancel_return_url: returnUrl.toString(),
     },
   });
   if (!response.ok) {
@@ -177,7 +180,7 @@ async function fetchAuthoritativePayment(config, input, payment) {
 }
 
 export async function processXenditWebhook(body, receivedToken) {
-  const config = getXenditConfig();
+  const config = getXenditWebhookConfig();
   if (!safeCallbackToken(receivedToken, config.webhookToken)) throw new HttpError(401, "INVALID_WEBHOOK", "Webhook pembayaran tidak terverifikasi.");
   const input = validateWebhookShape(body);
   if (!input) throw new HttpError(400, "INVALID_WEBHOOK", "Format webhook pembayaran tidak valid.");
