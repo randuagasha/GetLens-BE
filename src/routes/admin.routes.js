@@ -5,6 +5,7 @@ import { dashboardController } from "../controllers/admin.controller.js";
 import inventoryRoutes from "./admin-inventory.routes.js";
 import packageRoutes from "./admin-packages.routes.js";
 import borrowingRoutes from "./admin-borrowing.routes.js";
+import paymentRoutes from "./admin-payments.routes.js";
 
 const router = Router();
 
@@ -21,5 +22,6 @@ router.get("/dashboard", dashboardController);
 router.use("/inventory", inventoryRoutes);
 router.use("/packages", packageRoutes);
 router.use("/borrowings", borrowingRoutes);
+router.use("/payments", paymentRoutes);
 
 export default router;

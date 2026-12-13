@@ -10,6 +10,7 @@ const detailInclude = {
   items: { orderBy: { productNameSnapshot: "asc" } },
   allocations: { include: { physicalUnit: { select: { id: true, code: true, productId: true, status: true, condition: true } } } },
   statusHistory: { orderBy: { createdAt: "asc" }, include: { performedBy: { select: { id: true, email: true } } } },
+  payments: { select: { id: true, referenceId: true, providerSessionId: true, providerPaymentRequestId: true, providerPaymentId: true, amount: true, currency: true, status: true, expiresAt: true, paidAt: true, createdAt: true } },
 };
 
 function missing(message) { throw new HttpError(404, "NOT_FOUND", message); }
@@ -87,7 +88,7 @@ export async function listBorrowings(query = {}) {
   const { page, pageSize, status } = validateBorrowingListQuery(query);
   const where = status ? { status } : {};
   const [items, total] = await Promise.all([
-    prisma.borrowing.findMany({ where, skip: (page - 1) * pageSize, take: pageSize, orderBy: [{ createdAt: "desc" }, { id: "asc" }], include: { user: { select: { id: true, email: true } }, items: true, allocations: { include: { physicalUnit: { select: { id: true, code: true } } } } } }),
+    prisma.borrowing.findMany({ where, skip: (page - 1) * pageSize, take: pageSize, orderBy: [{ createdAt: "desc" }, { id: "asc" }], include: { user: { select: { id: true, email: true } }, items: true, allocations: { include: { physicalUnit: { select: { id: true, code: true } } } }, payments: { select: { id: true, referenceId: true, amount: true, currency: true, status: true, paidAt: true } } } }),
     prisma.borrowing.count({ where }),
   ]);
   return { items, pagination: pagination(page, pageSize, total) };

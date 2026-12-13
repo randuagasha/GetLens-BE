@@ -68,6 +68,15 @@ enum BorrowingStatus {
   OVERDUE
 }
 
+// Status pembayaran cuma bergerak lewat respons API Xendit yang sudah diverifikasi.
+enum PaymentStatus {
+  INITIATING
+  PENDING
+  PAID
+  EXPIRED
+  FAILED
+}
+
 model Users {
   id                 String              @id @default(uuid())
   email              String              @unique
@@ -201,12 +210,48 @@ model Borrowing {
   items                BorrowingItem[]
   allocations          BorrowingAllocation[]
   statusHistory        BorrowingStatusHistory[]
+  payments             Payment[]
   createdAt            DateTime                @default(now())
   updatedAt            DateTime                @updatedAt
 
   @@index([status, createdAt])
   @@index([userId, createdAt])
   @@index([rentalStartAt, rentalEndAt])
+}
+
+// Satu pembayaran per peminjaman mencegah checkout paralel yang bisa menagih dua kali.
+model Payment {
+  id                       String                @id @default(uuid())
+  borrowingId              String                @unique
+  borrowing                Borrowing             @relation(fields: [borrowingId], references: [id], onDelete: Restrict)
+  referenceId              String                @unique @db.VarChar(64)
+  providerSessionId        String?               @unique @db.VarChar(64)
+  providerPaymentRequestId String?               @unique @db.VarChar(64)
+  providerPaymentId        String?               @unique @db.VarChar(64)
+  checkoutUrl              String?               @db.VarChar(2048)
+  amount                   Decimal               @db.Decimal(12, 2)
+  currency                 String                @default("IDR") @db.VarChar(3)
+  status                   PaymentStatus         @default(INITIATING)
+  expiresAt                DateTime?
+  paidAt                   DateTime?
+  webhookEvents            PaymentWebhookEvent[]
+  createdAt                DateTime              @default(now())
+  updatedAt                DateTime              @updatedAt
+
+  @@index([status, createdAt])
+}
+
+// Simpan metadata event saja; payload webhook utuh bisa berisi data sensitif yang nggak dibutuhin.
+model PaymentWebhookEvent {
+  id             String   @id @default(uuid())
+  paymentId      String
+  payment        Payment  @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  eventKey       String   @unique @db.VarChar(64)
+  eventType      String   @db.VarChar(80)
+  providerStatus String   @db.VarChar(40)
+  receivedAt     DateTime @default(now())
+
+  @@index([paymentId, receivedAt])
 }
 
 // Harga, nama, dan kuantitas adalah snapshot supaya invoice lama tetap konsisten.
@@ -243,8 +288,8 @@ model BorrowingStatusHistory {
   id             String          @id @default(uuid())
   borrowingId    String
   borrowing      Borrowing       @relation(fields: [borrowingId], references: [id], onDelete: Restrict)
-  performedById  String
-  performedBy    Users           @relation("BorrowingHistoryActor", fields: [performedById], references: [id], onDelete: Restrict)
+  performedById  String?
+  performedBy    Users?          @relation("BorrowingHistoryActor", fields: [performedById], references: [id], onDelete: Restrict)
   fromStatus     BorrowingStatus?
   toStatus       BorrowingStatus
   note           String?         @db.VarChar(1000)

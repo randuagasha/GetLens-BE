@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import authRoutes from "./routes/auth.routes.js";
 import borrowingRoutes from "./routes/borrowing.routes.js";
+import paymentWebhookRoutes from "./routes/payment-webhook.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
 import { authConfig } from "./config/env.js";
 import { prisma } from "./services/prisma.js";
@@ -39,6 +40,7 @@ app.use(express.json({ limit: "10kb", strict: true }));
 app.get("/health", (_req, res) => res.json({ status: "ok" }));
 app.use("/api/auth", authRoutes);
 app.use("/api/borrowings", borrowingRoutes);
+app.use("/api/webhooks", paymentWebhookRoutes);
 // Prefix admin dipasang ke router yang sudah mengunci semua route dengan requireAuth + requireAdmin.
 app.use("/api/admin", adminRoutes);
 app.use((_req, res) => res.status(404).json({ error: { code: "NOT_FOUND", message: "Endpoint tidak ditemukan." } }));

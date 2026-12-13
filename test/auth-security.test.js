@@ -18,6 +18,8 @@ import { AuthError, findSessionUser, login, register, revokeSession, verifyEmail
 import { logoutController } from "../src/controllers/auth.controller.js";
 import { prisma } from "../src/services/prisma.js";
 import { approveBorrowing, createBorrowing } from "../src/services/borrowing.service.js";
+import { createPaymentSession, processXenditWebhook, safeCallbackToken, validateWebhookShape } from "../src/services/payment.service.js";
+import { getXenditConfig } from "../src/config/xendit.js";
 
 const secret = "test-only-secret-with-more-than-thirty-two-bytes";
 
@@ -551,6 +553,110 @@ test("borrowing approval skips units with overlapping reservations and allocates
   } finally {
     // Mock transaksi cuma hidup selama tes ini.
     prisma.$transaction = originalTransaction;
+  }
+});
+
+test("Xendit config requires server secrets and an HTTPS return URL", () => {
+  // Kunci Xendit tidak diwajibkan saat startup, tapi endpoint pembayaran wajib punya konfigurasi lengkap.
+  assert.throws(() => getXenditConfig({}), (error) => error instanceof HttpError && error.status === 503);
+  assert.throws(() => getXenditConfig({ XENDIT_SECRET_KEY: "secret", XENDIT_WEBHOOK_TOKEN: "token", XENDIT_RETURN_URL: "http://localhost/return" }), (error) => error instanceof HttpError && error.status === 503);
+  assert.equal(getXenditConfig({ XENDIT_SECRET_KEY: "secret", XENDIT_WEBHOOK_TOKEN: "token", XENDIT_RETURN_URL: "https://getlens.example/payment/return" }).returnUrl, "https://getlens.example/payment/return");
+  assert.equal(safeCallbackToken("callback-token", "callback-token"), true);
+  assert.equal(safeCallbackToken("wrong-token", "callback-token"), false);
+  assert.equal(validateWebhookShape({ event: "payment_session.completed", data: { payment_session_id: "ps-1", reference_id: "ref-1" } }).referenceId, "ref-1");
+  assert.equal(validateWebhookShape({ event: "payment.capture", data: {} }), null);
+});
+
+test("payment session uses database amount and stores only a validated checkout link", async () => {
+  // Simulasi provider memastikan body browser nggak punya pengaruh ke nominal pembayaran.
+  const originalTransaction = prisma.$transaction;
+  const originalUpdateMany = prisma.payment.updateMany;
+  const originalFindUnique = prisma.payment.findUnique;
+  const originalFetch = globalThis.fetch;
+  const oldConfig = Object.fromEntries(["XENDIT_SECRET_KEY", "XENDIT_WEBHOOK_TOKEN", "XENDIT_RETURN_URL"].map((key) => [key, process.env[key]]));
+  Object.assign(process.env, { XENDIT_SECRET_KEY: "secret-test-key", XENDIT_WEBHOOK_TOKEN: "callback-token", XENDIT_RETURN_URL: "https://getlens.example/payment/return" });
+  let createData;
+  let providerBody;
+  prisma.$transaction = async (callback) => callback({
+    $queryRaw: async () => [],
+    borrowing: { findUnique: async () => ({ id: "borrowing-1", userId: "user-1", status: "APPROVED_AWAITING_PAYMENT", totalAmount: "1234.56", payments: [] }) },
+    payment: { create: async ({ data }) => { createData = data; return { id: "payment-1", ...data }; } },
+  });
+  prisma.payment.updateMany = async ({ data }) => { Object.assign(createData, data); return { count: 1 }; };
+  prisma.payment.findUnique = async () => ({ id: "payment-1", ...createData, createdAt: new Date() });
+  globalThis.fetch = async (url, options) => {
+    providerBody = JSON.parse(options.body);
+    assert.match(options.headers.Authorization, /^Basic /);
+    return { ok: true, json: async () => ({ payment_session_id: "ps-test-session", reference_id: createData.referenceId, status: "ACTIVE", amount: 1234.56, currency: "IDR", payment_link_url: "https://checkout.xendit.co/sessions/ps-test-session", expires_at: new Date(Date.now() + 600000).toISOString() }) };
+  };
+
+  try {
+    const result = await createPaymentSession("borrowing-1", "user-1");
+    assert.equal(result.status, "PENDING");
+    assert.equal(result.amount, "1234.56");
+    assert.equal(providerBody.amount, 1234.56);
+    assert.equal(providerBody.currency, "IDR");
+    assert.equal(providerBody.allow_save_payment_method, "DISABLED");
+    assert.equal(createData.checkoutUrl, "https://checkout.xendit.co/sessions/ps-test-session");
+  } finally {
+    prisma.$transaction = originalTransaction;
+    prisma.payment.updateMany = originalUpdateMany;
+    prisma.payment.findUnique = originalFindUnique;
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(oldConfig)) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("Xendit webhook rechecks authoritative payment state and processes duplicates once", async () => {
+  // Callback diuji berulang; hanya API Xendit dengan status SUCCEEDED yang boleh menandai lunas.
+  const originalTransaction = prisma.$transaction;
+  const originalFindUnique = prisma.payment.findUnique;
+  const originalFetch = globalThis.fetch;
+  const oldConfig = Object.fromEntries(["XENDIT_SECRET_KEY", "XENDIT_WEBHOOK_TOKEN", "XENDIT_RETURN_URL"].map((key) => [key, process.env[key]]));
+  Object.assign(process.env, { XENDIT_SECRET_KEY: "secret-test-key", XENDIT_WEBHOOK_TOKEN: "callback-token", XENDIT_RETURN_URL: "https://getlens.example/payment/return" });
+  const paymentRecord = { id: "payment-1", borrowingId: "borrowing-1", referenceId: "getlens-reference", providerSessionId: "ps-test-session", amount: "1234.56", currency: "IDR", status: "PENDING" };
+  const eventKeys = new Set();
+  let paymentUpdates = 0;
+  let borrowingUpdated = false;
+  prisma.payment.findUnique = async () => ({ ...paymentRecord });
+  prisma.$transaction = async (callback) => callback({
+    $queryRaw: async () => [],
+    payment: {
+      findUnique: async () => ({ ...paymentRecord }),
+      update: async ({ data }) => { Object.assign(paymentRecord, data); paymentUpdates += 1; return paymentRecord; },
+    },
+    paymentWebhookEvent: {
+      findUnique: async ({ where }) => eventKeys.has(where.eventKey) ? { id: "event-1" } : null,
+      create: async ({ data }) => { eventKeys.add(data.eventKey); return data; },
+    },
+    borrowing: { findUnique: async () => ({ status: "APPROVED_AWAITING_PAYMENT" }), update: async () => { borrowingUpdated = true; return {}; } },
+    borrowingStatusHistory: { create: async () => ({}) },
+  });
+  globalThis.fetch = async (url) => {
+    const payload = url.includes("/sessions/")
+      ? { payment_session_id: "ps-test-session", reference_id: "getlens-reference", amount: 1234.56, currency: "IDR", session_type: "PAY", mode: "PAYMENT_LINK", status: "COMPLETED", latest_payment_request_id: "pr-test-request", updated: "2026-12-13T10:00:00Z" }
+      : url.includes("/payment_requests/")
+        ? { payment_request_id: "pr-test-request", reference_id: "getlens-reference", request_amount: 1234.56, currency: "IDR", status: "SUCCEEDED", payment_id: "py-test-payment", updated: "2026-12-13T10:00:00Z" }
+        : { payment_id: "py-test-payment", reference_id: "getlens-reference", request_amount: 1234.56, currency: "IDR", status: "SUCCEEDED", updated: "2026-12-13T10:00:00Z" };
+    return { ok: true, json: async () => payload };
+  };
+  const callback = { event: "payment_session.completed", data: { payment_session_id: "ps-test-session", reference_id: "getlens-reference" } };
+
+  try {
+    await assert.rejects(processXenditWebhook(callback, "wrong-token"), (error) => error instanceof HttpError && error.status === 401);
+    const first = await processXenditWebhook(callback, "callback-token");
+    const repeated = await processXenditWebhook(callback, "callback-token");
+    assert.equal(first.duplicate, false);
+    assert.equal(repeated.duplicate, true);
+    assert.equal(paymentRecord.status, "PAID");
+    assert.equal(paymentRecord.providerPaymentId, "py-test-payment");
+    assert.equal(paymentUpdates, 1);
+    assert.equal(borrowingUpdated, true);
+  } finally {
+    prisma.$transaction = originalTransaction;
+    prisma.payment.findUnique = originalFindUnique;
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(oldConfig)) value === undefined ? delete process.env[key] : process.env[key] = value;
   }
 });
 
